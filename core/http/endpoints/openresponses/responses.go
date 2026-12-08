@@ -89,7 +89,7 @@ func ResponsesEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, eval
 			return sendOpenResponsesError(c, 400, "invalid_request", fmt.Sprintf("failed to parse input: %v", err), "")
 		}
 		// Append new input messages
-		messages = append(messages, newMessages...)
+		messages = nameToolResults(append(messages, newMessages...))
 
 		// Add instructions as system message if provided
 		if input.Instructions != "" {
@@ -357,10 +357,9 @@ func convertORInputToMessages(input any, cfg *config.ModelConfig, callerID strin
 					outputBytes, _ := json.Marshal(output)
 					outputStr = string(outputBytes)
 				}
-				// For tool messages, we use the Name field to store the call ID
 				messages = append(messages, schema.Message{
 					Role:          "tool",
-					Name:          callID,
+					ToolCallID:    callID,
 					Content:       outputStr,
 					StringContent: outputStr,
 				})
@@ -389,7 +388,7 @@ func convertORInputToMessages(input any, cfg *config.ModelConfig, callerID strin
 				messages = append(messages, msg)
 			}
 		}
-		return mergeContiguousAssistantMessages(messages), nil
+		return nameToolResults(mergeContiguousAssistantMessages(messages)), nil
 	default:
 		return nil, fmt.Errorf("unsupported input type: %T", input)
 	}
@@ -477,7 +476,7 @@ func convertORItemToMessage(item *schema.ORItemField, responseID string) (schema
 		}
 		return schema.Message{
 			Role:          "tool",
-			Name:          item.CallID,
+			ToolCallID:    item.CallID,
 			Content:       outputStr,
 			StringContent: outputStr,
 		}, nil
@@ -668,7 +667,6 @@ func convertOROutputItemsToMessages(outputItems []schema.ORItemField) ([]schema.
 			}
 			messages = append(messages, schema.Message{
 				Role:          "tool",
-				Name:          item.CallID,
 				ToolCallID:    item.CallID,
 				Content:       outputStr,
 				StringContent: outputStr,
@@ -676,7 +674,30 @@ func convertOROutputItemsToMessages(outputItems []schema.ORItemField) ([]schema.
 		}
 	}
 
-	return mergeContiguousAssistantMessages(messages), nil
+	return nameToolResults(mergeContiguousAssistantMessages(messages)), nil
+}
+
+// nameToolResults gives each tool result the name of the function it answers,
+// found through its tool_call_id among the tool calls before it. A
+// function_call_output item carries only the call_id, but chat templates
+// render the result with the function name (and many, e.g. Mistral's, need
+// the tool_call_id too). A result whose call is not in messages, as when the
+// call came in an earlier request, keeps its name; call it again once the
+// messages of that request are prepended.
+func nameToolResults(messages []schema.Message) []schema.Message {
+	names := map[string]string{}
+	for i := range messages {
+		m := &messages[i]
+		for _, tc := range m.ToolCalls {
+			if tc.ID != "" && tc.FunctionCall.Name != "" {
+				names[tc.ID] = tc.FunctionCall.Name
+			}
+		}
+		if m.Role == "tool" && m.Name == "" && m.ToolCallID != "" {
+			m.Name = names[m.ToolCallID]
+		}
+	}
+	return messages
 }
 
 // mergeContiguousAssistantMessages merges contiguous assistant messages into one.
