@@ -270,6 +270,8 @@ func (sc *JSONSchemaConverter) visit(schema map[string]any, name string, rootSch
 		}
 		rule := strings.Join(enumRules, " | ")
 		return sc.addRule(ruleName, rule), nil
+	} else if len(schemaTypes) > 1 {
+		return sc.visitTypeUnion(schema, schemaTypes, ruleName, rootSchema)
 	} else if properties, exists := schema["properties"].(map[string]any); schemaType == "object" && exists {
 		propOrder := sc.propOrder
 		var propPairs []struct {
@@ -361,31 +363,67 @@ func (sc *JSONSchemaConverter) visit(schema map[string]any, name string, rootSch
 				return sc.addRule(ruleName, rule), nil
 			}
 		}
-		// Handle primitive types, including multi-type arrays like ["string", "null"]
-		if len(schemaTypes) > 1 {
-			// Generate a union of multiple primitive types
-			var typeRules []string
-			for _, t := range schemaTypes {
-				primitiveRule, exists := PRIMITIVE_RULES[t]
-				if !exists {
-					return "", fmt.Errorf("unrecognized type in multi-type schema: %s (schema: %v)", t, schema)
-				}
-				typeRules = append(typeRules, primitiveRule)
-			}
-			rule := "(" + strings.Join(typeRules, " | ") + ")"
-			return sc.addRule(ruleName, rule), nil
-		} else {
-			// Single type
-			primitiveRule, exists := PRIMITIVE_RULES[schemaType]
+		primitiveRule, exists := PRIMITIVE_RULES[schemaType]
+		if !exists {
+			return "", fmt.Errorf("unrecognized schema: %v (type: %s)", schema, schemaType)
+		}
+		if ruleName == "root" {
+			schemaType = "root"
+		}
+		return sc.addRule(schemaType, primitiveRule), nil
+	}
+}
+
+// visitTypeUnion builds the rule of a schema whose type is a list, such as
+// ["object", "null"] (the form OpenAI strict mode uses for an optional
+// field). Each listed type is an alternative. A type whose keywords shape
+// the value (an object's properties, an array's items, a string's length
+// bounds) is visited as a schema of that single type, so those keywords
+// apply to it alone and the other alternatives, null in particular, stay
+// allowed. Any other type is its plain primitive rule.
+func (sc *JSONSchemaConverter) visitTypeUnion(schema map[string]any, types []string, ruleName string, rootSchema map[string]any) (string, error) {
+	alternatives := make([]string, 0, len(types))
+	for _, t := range types {
+		if !typeUsesKeywords(schema, t) {
+			primitiveRule, exists := PRIMITIVE_RULES[t]
 			if !exists {
-				return "", fmt.Errorf("unrecognized schema: %v (type: %s)", schema, schemaType)
+				return "", fmt.Errorf("unrecognized type in multi-type schema: %s (schema: %v)", t, schema)
 			}
-			if ruleName == "root" {
-				schemaType = "root"
+			alternatives = append(alternatives, primitiveRule)
+			continue
+		}
+		single := make(map[string]any, len(schema))
+		for k, v := range schema {
+			single[k] = v
+		}
+		single["type"] = t
+		alternative, err := sc.visit(single, fmt.Sprintf("%s-%s", ruleName, t), rootSchema)
+		if err != nil {
+			return "", err
+		}
+		alternatives = append(alternatives, alternative)
+	}
+	return sc.addRule(ruleName, "("+strings.Join(alternatives, " | ")+")"), nil
+}
+
+// typeUsesKeywords reports whether schema has keywords that constrain a
+// value of type t beyond its primitive rule.
+func typeUsesKeywords(schema map[string]any, t string) bool {
+	switch t {
+	case "object":
+		_, ok := schema["properties"]
+		return ok
+	case "array":
+		_, ok := schema["items"]
+		return ok
+	case "string":
+		for _, k := range []string{"minLength", "maxLength"} {
+			if _, ok := schema[k]; ok {
+				return true
 			}
-			return sc.addRule(schemaType, primitiveRule), nil
 		}
 	}
+	return false
 }
 func (sc *JSONSchemaConverter) resolveReference(ref string, rootSchema map[string]any) (map[string]any, error) {
 	if !strings.HasPrefix(ref, "#/$defs/") {
